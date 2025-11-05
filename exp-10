@@ -1,0 +1,422 @@
+/*
+Single-file Social Media App (backend + frontend)
+Filename: social_media_app_combined.js
+
+Overview
+- Single Node.js Express file that implements:
+  - User auth (register/login with bcrypt + JWT access/refresh)
+  - Posts (create/read/delete) stored in SQLite (better-sqlite3)
+  - Simple presigned S3 URL generation (uses AWS SDK if AWS creds present; otherwise returns mock URL)
+  - Serves a minimal frontend at GET / (HTML + client JS) that demonstrates auth, create post (image upload), list posts, like
+
+Files contained here (all-in-one):
+- social_media_app_combined.js (this file)
+
+Requirements
+- Node 18+
+- npm install
+
+Run
+1. Create .env file (see below for variables)
+2. npm install
+3. node social_media_app_combined.js
+4. Visit http://localhost:4000
+
+Environment variables (.env)
+PORT=4000
+JWT_ACCESS_SECRET=replace_this_access_secret
+JWT_REFRESH_SECRET=replace_this_refresh_secret
+ACCESS_TOKEN_EXPIRES_IN=15m
+REFRESH_TOKEN_EXPIRES_IN=30d
+AWS_REGION=ap-south-1                    # optional
+AWS_ACCESS_KEY_ID=                        # optional
+AWS_SECRET_ACCESS_KEY=                    # optional
+S3_BUCKET=                               # optional
+
+Notes
+- This is an educational, single-file app. For production, split into modules, add migrations, validations, secure cookie storage, HTTPS, CORS hardening, rate-limiting, and proper S3 bucket policies.
+*/
+
+// ----------------- package.json helper -----------------
+// If you want, create package.json with these deps:
+// {
+//   "name": "social-single",
+//   "version": "1.0.0",
+//   "main": "social_media_app_combined.js",
+//   "type": "module",
+//   "scripts": {"start": "node social_media_app_combined.js"},
+//   "dependencies": {
+//     "better-sqlite3": "^8.0.0",
+//     "bcrypt": "^5.1.0",
+//     "cookie-parser": "^1.4.6",
+//     "dotenv": "^16.0.0",
+//     "express": "^4.18.2",
+//     "jsonwebtoken": "^9.0.0",
+//     "multer": "^1.4.5",
+//     "aws-sdk": "^2.1400.0"
+//   }
+// }
+
+// ----------------- code starts here -----------------
+import express from 'express';
+import jwt from 'jsonwebtoken';
+import bcrypt from 'bcrypt';
+import Database from 'better-sqlite3';
+import dotenv from 'dotenv';
+import cookieParser from 'cookie-parser';
+import multer from 'multer';
+import { v4 as uuidv4 } from 'uuid';
+import AWS from 'aws-sdk';
+import fs from 'fs';
+import path from 'path';
+
+// Load env
+dotenv.config();
+
+const PORT = process.env.PORT || 4000;
+const ACCESS_SECRET = process.env.JWT_ACCESS_SECRET || 'access-secret';
+const REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'refresh-secret';
+const ACCESS_EXPIRES = process.env.ACCESS_TOKEN_EXPIRES_IN || '15m';
+const REFRESH_EXPIRES = process.env.REFRESH_TOKEN_EXPIRES_IN || '30d';
+
+// Optional AWS config for presign
+const S3_BUCKET = process.env.S3_BUCKET || '';
+if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
+  AWS.config.update({ region: process.env.AWS_REGION || 'ap-south-1' });
+}
+const s3 = new AWS.S3();
+
+// Setup DB (sqlite)
+const dbFile = path.resolve('./social.db');
+const firstRun = !fs.existsSync(dbFile);
+const db = new Database(dbFile);
+
+if (firstRun) {
+  db.exec(`
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      email TEXT UNIQUE,
+      password_hash TEXT,
+      name TEXT,
+      username TEXT UNIQUE,
+      avatar_url TEXT,
+      created_at TEXT
+    );
+
+    CREATE TABLE posts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT,
+      content TEXT,
+      media_url TEXT,
+      like_count INTEGER DEFAULT 0,
+      created_at TEXT,
+      FOREIGN KEY(user_id) REFERENCES users(id)
+    );
+
+    CREATE TABLE refresh_tokens (
+      token TEXT PRIMARY KEY,
+      user_id TEXT,
+      expires_at TEXT
+    );
+  `);
+}
+
+// Helpers
+function signAccess(userId) {
+  return jwt.sign({ sub: userId }, ACCESS_SECRET, { expiresIn: ACCESS_EXPIRES });
+}
+function signRefresh(userId) {
+  return jwt.sign({ sub: userId }, REFRESH_SECRET, { expiresIn: REFRESH_EXPIRES });
+}
+
+function verifyAccess(token) {
+  return jwt.verify(token, ACCESS_SECRET);
+}
+function verifyRefresh(token) {
+  return jwt.verify(token, REFRESH_SECRET);
+}
+
+// Express app
+const app = express();
+app.use(express.json());
+app.use(cookieParser());
+app.use(express.static(path.join(process.cwd(), 'public'))); // optional
+
+// Multer for simple form image uploads (fallback)
+const upload = multer({ dest: 'uploads/' });
+
+// Auth middleware
+function authMiddleware(req, res, next) {
+  const header = req.headers['authorization'];
+  if (!header) return res.status(401).json({ error: 'missing auth' });
+  const parts = header.split(' ');
+  if (parts.length !== 2) return res.status(401).json({ error: 'bad auth' });
+  const token = parts[1];
+  try {
+    const payload = verifyAccess(token);
+    (req as any).userId = payload.sub;
+    next();
+  } catch (e) {
+    return res.status(401).json({ error: 'invalid token' });
+  }
+}
+
+// Routes
+app.post('/auth/register', async (req, res) => {
+  const { email, password, name, username } = req.body;
+  if (!email || !password || !username) return res.status(400).json({ error: 'missing fields' });
+  const id = uuidv4();
+  const hash = await bcrypt.hash(password, 10);
+  try {
+    const stmt = db.prepare('INSERT INTO users (id,email,password_hash,name,username,created_at) VALUES (?,?,?,?,?,?)');
+    stmt.run(id, email, hash, name || '', username, new Date().toISOString());
+    const access = signAccess(id);
+    const refresh = signRefresh(id);
+    // store refresh
+    db.prepare('INSERT INTO refresh_tokens (token,user_id,expires_at) VALUES (?,?,?)').run(refresh, id, new Date(Date.now() + 30*24*60*60*1000).toISOString());
+    res.json({ access, refresh });
+  } catch (err) {
+    res.status(400).json({ error: 'user exists or invalid' });
+  }
+});
+
+app.post('/auth/login', async (req, res) => {
+  const { email, password } = req.body;
+  if (!email || !password) return res.status(400).json({ error: 'missing' });
+  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+  if (!user) return res.status(400).json({ error: 'no user' });
+  const ok = await bcrypt.compare(password, user.password_hash);
+  if (!ok) return res.status(400).json({ error: 'bad creds' });
+  const access = signAccess(user.id);
+  const refresh = signRefresh(user.id);
+  db.prepare('INSERT OR REPLACE INTO refresh_tokens (token,user_id,expires_at) VALUES (?,?,?)').run(refresh, user.id, new Date(Date.now() + 30*24*60*60*1000).toISOString());
+  res.json({ access, refresh });
+});
+
+app.post('/auth/refresh', (req, res) => {
+  const { refresh } = req.body;
+  if (!refresh) return res.status(400).json({ error: 'missing' });
+  try {
+    const payload = verifyRefresh(refresh) as any;
+    const tokenRow = db.prepare('SELECT * FROM refresh_tokens WHERE token = ?').get(refresh);
+    if (!tokenRow) return res.status(401).json({ error: 'invalid refresh' });
+    const newAccess = signAccess(payload.sub);
+    const newRefresh = signRefresh(payload.sub);
+    db.prepare('INSERT OR REPLACE INTO refresh_tokens (token,user_id,expires_at) VALUES (?,?,?)').run(newRefresh, payload.sub, new Date(Date.now() + 30*24*60*60*1000).toISOString());
+    // delete old
+    db.prepare('DELETE FROM refresh_tokens WHERE token = ?').run(refresh);
+    res.json({ access: newAccess, refresh: newRefresh });
+  } catch (e) {
+    res.status(401).json({ error: 'invalid refresh' });
+  }
+});
+
+app.post('/auth/logout', (req, res) => {
+  const { refresh } = req.body;
+  if (refresh) db.prepare('DELETE FROM refresh_tokens WHERE token = ?').run(refresh);
+  res.json({ ok: true });
+});
+
+// Simple user profile
+app.get('/users/me', authMiddleware, (req, res) => {
+  const userId = (req as any).userId;
+  const user = db.prepare('SELECT id,email,name,username,avatar_url,created_at FROM users WHERE id = ?').get(userId);
+  res.json({ user });
+});
+
+// Create post (with optional media_url). If client wants to upload to S3, use /media/presign first.
+app.post('/posts', authMiddleware, upload.single('file'), (req, res) => {
+  const userId = (req as any).userId;
+  const content = req.body.content || '';
+  let media_url = null;
+  if (req.file) {
+    // file was uploaded to server via multipart (fallback)
+    media_url = '/uploads/' + req.file.filename; // Note: serving uploads directory not configured; this is demo only
+  } else if (req.body.media_url) {
+    media_url = req.body.media_url;
+  }
+  const id = uuidv4();
+  db.prepare('INSERT INTO posts (id,user_id,content,media_url,created_at) VALUES (?,?,?,?,?)').run(id, userId, content, media_url, new Date().toISOString());
+  const post = db.prepare('SELECT * FROM posts WHERE id = ?').get(id);
+  res.json({ post });
+});
+
+app.get('/posts', (req, res) => {
+  const posts = db.prepare('SELECT p.*, u.username, u.avatar_url FROM posts p JOIN users u ON p.user_id = u.id ORDER BY created_at DESC LIMIT 100').all();
+  res.json({ posts });
+});
+
+app.post('/posts/:id/like', authMiddleware, (req, res) => {
+  const postId = req.params.id;
+  db.prepare('UPDATE posts SET like_count = like_count + 1 WHERE id = ?').run(postId);
+  const post = db.prepare('SELECT * FROM posts WHERE id = ?').get(postId);
+  res.json({ post });
+});
+
+// Presign endpoint (if AWS creds present). Returns PUT URL to upload to S3 and the final public URL (if bucket public or fronted by CloudFront)
+app.post('/media/presign', authMiddleware, async (req, res) => {
+  const { filename, contentType } = req.body;
+  if (!filename || !contentType) return res.status(400).json({ error: 'missing' });
+  const key = `uploads/${uuidv4()}-${path.basename(filename)}`;
+  if (S3_BUCKET && AWS.config.credentials) {
+    const params = { Bucket: S3_BUCKET, Key: key, ContentType: contentType };
+    try {
+      const url = s3.getSignedUrl('putObject', { ...params, Expires: 300 });
+      const publicUrl = `https://${S3_BUCKET}.s3.amazonaws.com/${key}`;
+      return res.json({ uploadUrl: url, publicUrl });
+    } catch (e) {
+      return res.status(500).json({ error: 's3 error', details: String(e) });
+    }
+  } else {
+    // mock
+    const publicUrl = `https://example.com/mock/${key}`;
+    return res.json({ uploadUrl: publicUrl, publicUrl });
+  }
+});
+
+// Serve a minimal frontend
+app.get('/', (req, res) => {
+  res.type('html').send(`<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Social Single-file Demo</title>
+<style>body{font-family:system-ui,Arial;margin:20px}input,button,textarea{display:block;margin:8px 0;padding:8px;width:100%;max-width:420px}img{max-width:200px}</style>
+</head>
+<body>
+<h1>Social App — Single File Demo</h1>
+<section id="auth">
+  <h2>Register</h2>
+  <input id="reg_email" placeholder="email" />
+  <input id="reg_username" placeholder="username" />
+  <input id="reg_name" placeholder="name" />
+  <input id="reg_password" type="password" placeholder="password" />
+  <button id="btn_register">Register</button>
+
+  <h2>Login</h2>
+  <input id="login_email" placeholder="email" />
+  <input id="login_password" type="password" placeholder="password" />
+  <button id="btn_login">Login</button>
+  <div id="me"></div>
+</section>
+<hr />
+<section id="post_form">
+  <h2>Create Post</h2>
+  <textarea id="post_content" placeholder="write something..."></textarea>
+  <input id="post_file" type="file" />
+  <button id="btn_post">Create Post</button>
+</section>
+<hr />
+<section>
+  <h2>Feed</h2>
+  <div id="feed"></div>
+</section>
+
+<script>
+let access = null;
+let refresh = null;
+
+async function api(path, opts={}){
+  const headers = opts.headers||{};
+  if (access) headers['Authorization'] = 'Bearer ' + access;
+  const res = await fetch('/api'+path, {...opts, headers});
+  if (res.status===401 && refresh){
+    // try refresh
+    const r = await fetch('/api/auth/refresh', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({refresh})});
+    if (r.ok){ const data = await r.json(); access = data.access; refresh = data.refresh; localStorage.setItem('access', access); localStorage.setItem('refresh', refresh); return api(path, opts); }
+  }
+  return res;
+}
+
+// Wire up simple client that hits the server endpoints above (note server mounts handlers at root; we proxy to /api/* by prefix)
+
+// Register
+document.getElementById('btn_register').onclick = async ()=>{
+  const email = document.getElementById('reg_email').value;
+  const username = document.getElementById('reg_username').value;
+  const name = document.getElementById('reg_name').value;
+  const password = document.getElementById('reg_password').value;
+  const res = await fetch('/auth/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,username,name,password})});
+  const data = await res.json();
+  if (data.access){ access=data.access; refresh=data.refresh; localStorage.setItem('access',access); localStorage.setItem('refresh',refresh); alert('registered'); loadMe(); loadFeed(); }
+  else alert(JSON.stringify(data));
+}
+
+// Login
+document.getElementById('btn_login').onclick = async ()=>{
+  const email = document.getElementById('login_email').value;
+  const password = document.getElementById('login_password').value;
+  const res = await fetch('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password})});
+  const data = await res.json();
+  if (data.access){ access=data.access; refresh=data.refresh; localStorage.setItem('access',access); localStorage.setItem('refresh',refresh); alert('logged in'); loadMe(); loadFeed(); }
+  else alert(JSON.stringify(data));
+}
+
+async function loadMe(){
+  if (!access) return;
+  const res = await fetch('/users/me',{headers:{'Authorization':'Bearer '+access}});
+  const j = await res.json();
+  document.getElementById('me').innerText = j.user ? ('Logged in as '+j.user.username) : 'not logged';
+}
+
+// Create post with optional file upload via presign
+document.getElementById('btn_post').onclick = async ()=>{
+  const content = document.getElementById('post_content').value;
+  const fileEl = document.getElementById('post_file');
+  let media_url = null;
+  if (fileEl.files.length){
+    const f = fileEl.files[0];
+    // request presign
+    const pr = await fetch('/media/presign', {method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+access},body:JSON.stringify({filename:f.name,contentType:f.type})});
+    const prj = await pr.json();
+    // upload to presigned URL
+    await fetch(prj.uploadUrl, {method:'PUT', body: f, headers: {'Content-Type': f.type}});
+    media_url = prj.publicUrl;
+  }
+  const body = {content, media_url};
+  const res = await fetch('/posts',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+access},body:JSON.stringify(body)});
+  const j = await res.json();
+  if (j.post) { alert('posted'); loadFeed(); }
+  else alert(JSON.stringify(j));
+}
+
+async function loadFeed(){
+  const res = await fetch('/posts');
+  const j = await res.json();
+  const feed = document.getElementById('feed'); feed.innerHTML='';
+  j.posts.forEach(p=>{
+    const d = document.createElement('div'); d.style.border='1px solid #ddd'; d.style.padding='8px'; d.style.margin='8px 0';
+    d.innerHTML = `<strong>@${p.username}</strong> <small>${new Date(p.created_at).toLocaleString()}</small><p>${p.content||''}</p>` + (p.media_url? `<img src="${p.media_url}" />` : '') + `<p>Likes: ${p.like_count} <button data-id="${p.id}">Like</button></p>`;
+    feed.appendChild(d);
+    d.querySelector('button').onclick = async ()=>{ await fetch('/posts/'+p.id+'/like',{method:'POST',headers:{'Authorization':'Bearer '+access}}); loadFeed(); };
+  });
+}
+
+// Load persisted tokens
+window.addEventListener('load', ()=>{
+  access = localStorage.getItem('access');
+  refresh = localStorage.getItem('refresh');
+  loadMe(); loadFeed();
+});
+</script>
+</body>
+</html>`);
+});
+
+// Mount API routes under /api to match client helper
+const apiRouter = express.Router();
+apiRouter.post('/auth/register', app._router.stack.find(r => r.route && r.route.path === '/auth/register').route.stack[0].handle);
+apiRouter.post('/auth/login', app._router.stack.find(r => r.route && r.route.path === '/auth/login').route.stack[0].handle);
+apiRouter.post('/auth/refresh', app._router.stack.find(r => r.route && r.route.path === '/auth/refresh').route.stack[0].handle);
+apiRouter.post('/auth/logout', app._router.stack.find(r => r.route && r.route.path === '/auth/logout').route.stack[0].handle);
+apiRouter.get('/users/me', app._router.stack.find(r => r.route && r.route.path === '/users/me').route.stack[0].handle);
+apiRouter.post('/posts', app._router.stack.find(r => r.route && r.route.path === '/posts').route.stack[0].handle);
+apiRouter.get('/posts', app._router.stack.find(r => r.route && r.route.path === '/posts').route.stack[0].handle);
+apiRouter.post('/posts/:id/like', app._router.stack.find(r => r.route && r.route.path === '/posts/:id/like').route.stack[0].handle);
+apiRouter.post('/media/presign', app._router.stack.find(r => r.route && r.route.path === '/media/presign').route.stack[0].handle);
+
+app.use('/api', apiRouter);
+
+// Start
+app.listen(PORT, () => console.log(`Server running at http://localhost:${PORT}`));
